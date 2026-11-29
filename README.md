@@ -46,6 +46,7 @@ scripts/migrate.py                                # idempotent schema migration 
 docker-compose.yml                                  # local Postgres + Redis for development
 Dockerfile                                            # app image, shared by the API and worker containers
 k8s/                                                    # Deployments/Services/ConfigMap/Secret/Job -- verified locally via kind
+frontend/                                                 # React (Vite) UI: submit a backtest, poll status, view metrics + equity curve
 ```
 
 ## Setup
@@ -128,6 +129,24 @@ curl localhost:5050/backtests/<id>     # poll: pending -> running -> completed/f
 curl localhost:5050/backtests          # list recent runs
 curl localhost:5050/strategies         # what strategy names are valid
 ```
+
+## Run the web UI
+
+A small React (Vite) front-end in `frontend/`: submit a backtest, watch it
+poll pending -> running -> completed, view metrics and the equity curve,
+and revisit recent runs. With the API running on :5050 (see above):
+
+```bash
+cd frontend
+npm install
+npm run dev          # http://localhost:5173
+```
+
+The Flask API sends no CORS headers, so the dev server proxies `/api/*` to
+it. Point at a different API (e.g. the k8s port-forward) with
+`API_URL=http://localhost:5051 npm run dev`. Strategy parameter fields are
+defined in `frontend/src/strategyParams.js` since `/strategies` only
+returns names.
 
 ## Run on Kubernetes
 
