@@ -67,3 +67,33 @@ def test_bootstrap_ci_empty_series():
     assert result["point_estimate"] == 0.0
     assert result["lower"] == 0.0
     assert result["upper"] == 0.0
+
+
+def test_block_bootstrap_widens_ci_for_autocorrelated_returns():
+    # AR(1) with strong positive autocorrelation: iid resampling destroys the
+    # dependence and understates variance of the mean; blocks preserve it.
+    rng = np.random.default_rng(6)
+    noise = rng.normal(0, 0.01, size=600)
+    r = np.empty(600)
+    r[0] = noise[0]
+    for t in range(1, 600):
+        r[t] = 0.8 * r[t - 1] + noise[t]
+
+    iid = bootstrap_confidence_interval(r, n_resamples=500, random_state=6)
+    block = bootstrap_confidence_interval(r, n_resamples=500, random_state=6, block_size=30)
+    assert (block["upper"] - block["lower"]) > 1.5 * (iid["upper"] - iid["lower"])
+
+
+def test_block_bootstrap_contains_point_estimate():
+    rng = np.random.default_rng(7)
+    returns = rng.normal(loc=0.001, scale=0.01, size=300)
+    result = bootstrap_confidence_interval(returns, n_resamples=300, random_state=7, block_size=20)
+    assert result["lower"] <= result["point_estimate"] <= result["upper"]
+    assert len(result["resamples"]) == 300
+
+
+def test_block_bootstrap_rejects_invalid_block_size():
+    with pytest.raises(ValueError):
+        bootstrap_confidence_interval(np.zeros(10) + 0.01, block_size=0)
+    with pytest.raises(ValueError):
+        bootstrap_confidence_interval(np.zeros(10) + 0.01, block_size=11)
