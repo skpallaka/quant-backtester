@@ -29,3 +29,44 @@ def time_based_split(data: pd.DataFrame, test_size: float = 0.2) -> tuple[pd.Dat
     train = data.iloc[:split_idx]
     test = data.iloc[split_idx:]
     return train, test
+
+
+def walk_forward_splits(
+    data: pd.DataFrame,
+    first_test_year: int,
+    last_test_year: int | None = None,
+    train_years: int | None = None,
+) -> list[tuple[int, pd.DataFrame, pd.DataFrame]]:
+    """Yearly walk-forward splits: [(test_year, train, test), ...].
+
+    A single train/test split gives ONE out-of-sample number from ONE
+    market regime. Walk-forward repeats the split once per calendar year:
+    for each test year Y, train on everything before Jan 1 of Y and test
+    on Y alone, so a model is re-fit as new data arrives -- the way it
+    would actually be run -- and you get one out-of-sample result per
+    regime (2020 crash, 2021 rally, 2022 bear market, ...) instead of one
+    number that may just reflect which way the market went that year.
+
+    `train_years=None` uses an expanding window (all prior history);
+    an int uses a rolling window of that many years. Years with no test
+    rows or no train rows are skipped.
+    """
+    if not data.index.is_monotonic_increasing:
+        raise ValueError("data must be sorted ascending by date before splitting")
+    if train_years is not None and train_years < 1:
+        raise ValueError("train_years must be >= 1")
+
+    last_test_year = last_test_year if last_test_year is not None else int(data.index.max().year)
+    splits = []
+    for year in range(first_test_year, last_test_year + 1):
+        test_start = pd.Timestamp(year=year, month=1, day=1)
+        test_end = pd.Timestamp(year=year + 1, month=1, day=1)
+        train_start = (
+            pd.Timestamp(year=year - train_years, month=1, day=1) if train_years is not None else data.index.min()
+        )
+
+        train = data[(data.index >= train_start) & (data.index < test_start)]
+        test = data[(data.index >= test_start) & (data.index < test_end)]
+        if len(train) and len(test):
+            splits.append((year, train, test))
+    return splits
