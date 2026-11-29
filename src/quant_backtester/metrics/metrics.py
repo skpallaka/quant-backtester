@@ -55,6 +55,7 @@ def bootstrap_confidence_interval(
     n_resamples: int = 1000,
     confidence: float = 0.95,
     random_state: int | None = None,
+    block_size: int | None = None,
 ) -> dict:
     """Bootstrap CI for `metric_fn` applied to `returns`.
 
@@ -65,17 +66,34 @@ def bootstrap_confidence_interval(
     chance alone?" -- it does NOT tell you whether the strategy will work
     out-of-sample, only whether the in-sample result is statistically
     distinguishable from noise.
+
+    `block_size=None` resamples individual days (iid bootstrap). Strategy
+    returns aren't iid -- a trend-follower holds positions for weeks, and
+    volatility clusters -- so shuffling single days breaks that dependence
+    and understates the true variance. Passing e.g. `block_size=20` uses a
+    circular moving-block bootstrap: it resamples contiguous 20-day runs,
+    preserving short-range dependence, which gives honestly wider intervals.
     """
     r = np.asarray(returns, dtype=float)
     if len(r) == 0:
         return {"point_estimate": 0.0, "lower": 0.0, "upper": 0.0, "resamples": np.array([])}
+    if block_size is not None and not 1 <= block_size <= len(r):
+        raise ValueError("block_size must be between 1 and len(returns)")
 
     rng = np.random.default_rng(random_state)
     n = len(r)
     resample_estimates = np.empty(n_resamples)
-    for i in range(n_resamples):
-        sample = rng.choice(r, size=n, replace=True)
-        resample_estimates[i] = metric_fn(sample)
+    if block_size is None:
+        for i in range(n_resamples):
+            sample = rng.choice(r, size=n, replace=True)
+            resample_estimates[i] = metric_fn(sample)
+    else:
+        n_blocks = -(-n // block_size)  # ceil
+        offsets = np.arange(block_size)
+        for i in range(n_resamples):
+            starts = rng.integers(0, n, size=n_blocks)
+            idx = ((starts[:, None] + offsets[None, :]) % n).ravel()[:n]
+            resample_estimates[i] = metric_fn(r[idx])
 
     alpha = 1 - confidence
     lower, upper = np.percentile(resample_estimates, [100 * alpha / 2, 100 * (1 - alpha / 2)])

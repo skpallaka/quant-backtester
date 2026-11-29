@@ -1,10 +1,17 @@
 # quant-backtester
 
 A small, from-scratch backtesting engine: data layer, a pluggable strategy
-interface, statistically-honest performance metrics, and five strategies
+interface, statistically-honest performance metrics (multiple-testing
+correction, buy-and-hold benchmark, walk-forward validation), and five strategies
 (moving average crossover, RSI, momentum, mean reversion, logistic
 regression baseline) -- backed by a Postgres-backed Flask API with async
 backtest execution via Celery/Redis.
+
+**Research findings:** [docs/REPORT.md](docs/REPORT.md) -- 55 strategy/ticker
+backtests, 4 looked significant on their own, **0 survive** a Holm or
+Benjamini-Hochberg correction, none beat buy-and-hold on fresh 2024-2026
+data, and the "only tech works" pattern is mostly explained by tech
+stocks' own uptrend.
 
 See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for a diagram of the full
 system (what's built vs. what's still planned on AWS) and the reasoning
@@ -17,8 +24,10 @@ src/quant_backtester/
   data/loader.py        # yfinance fetch + Postgres cache (cache-first, upserts missing dates)
   engine/strategy.py     # Strategy ABC -- engine knows nothing about strategy internals
   engine/backtest.py      # core day-by-day loop, transaction costs, no-lookahead execution
-  engine/validation.py    # time-based (non-shuffled) train/test split
-  metrics/metrics.py       # Sharpe ratio, max drawdown, bootstrap confidence intervals
+  engine/validation.py    # time-based (non-shuffled) train/test split + yearly walk-forward splits
+  metrics/metrics.py       # Sharpe ratio, max drawdown, bootstrap confidence intervals (iid or block)
+  metrics/multiple_testing.py # p-values, Bonferroni/Holm/BH/BY correction, expected max Sharpe
+  evaluation.py            # shared per-run scoring for research scripts, incl. buy-and-hold benchmark
   strategies/               # moving_average, rsi, momentum, mean_reversion, logistic
   api/app.py                # Flask REST API: enqueue backtests, read back results
   api/tasks.py                # Celery app + the async backtest task (runs on a worker, not the request thread)
@@ -27,15 +36,17 @@ src/quant_backtester/
   logging_config.py                 # JSON log formatter -- same stdout output CloudWatch will later ingest
   tickers.py                          # shared 34-ticker universe (9 sectors), used by backtest grid + Spark job
 migrations/                            # versioned SQL schema, applied by scripts/migrate.py
-tests/                                   # pytest suite (49 tests) covering all of the above
+tests/                                   # pytest suite (73 tests) covering all of the above
 scripts/run_backtest.py                   # end-to-end example: fetch -> split -> backtest -> report
-scripts/run_backtest_grid.py                # strategy backtests across a diversified ticker set
+scripts/run_backtest_grid.py                # strategy backtests across a diversified ticker set, with corrections
+scripts/run_walk_forward.py                 # fresh 2024+ holdout, yearly walk-forward, "why only tech" analysis
 scripts/fetch_universe.py                     # populate Postgres for the full ticker universe
 scripts/spark_analysis.py                       # PySpark: JDBC read, window functions, groupBy aggregation
 scripts/migrate.py                                # idempotent schema migration runner (local Postgres or RDS)
 docker-compose.yml                                  # local Postgres + Redis for development
 Dockerfile                                            # app image, shared by the API and worker containers
 k8s/                                                    # Deployments/Services/ConfigMap/Secret/Job -- verified locally via kind
+frontend/                                                 # React (Vite) UI: submit a backtest, poll status, view metrics + equity curve
 ```
 
 ## Setup
@@ -60,6 +71,17 @@ if unset -- override `DATABASE_URL` to point at RDS once that exists.
 ```bash
 python scripts/run_backtest.py SPY
 ```
+
+## Run the research (grid + out-of-sample tests)
+
+```bash
+python scripts/run_backtest_grid.py   # 55 runs on the original split, with Holm/BH and buy-and-hold
+python scripts/run_walk_forward.py    # fresh 2024+ holdout, yearly walk-forward, tech-effect regression
+```
+
+Writes `results/backtest_grid_results.csv`, `holdout_2024_results.csv`,
+`walk_forward_panel.csv` and `walk_forward_pooled.csv`. The method and
+findings are written up in [docs/REPORT.md](docs/REPORT.md).
 
 ## Run the Spark analysis
 
@@ -107,6 +129,24 @@ curl localhost:5050/backtests/<id>     # poll: pending -> running -> completed/f
 curl localhost:5050/backtests          # list recent runs
 curl localhost:5050/strategies         # what strategy names are valid
 ```
+
+## Run the web UI
+
+A small React (Vite) front-end in `frontend/`: submit a backtest, watch it
+poll pending -> running -> completed, view metrics and the equity curve,
+and revisit recent runs. With the API running on :5050 (see above):
+
+```bash
+cd frontend
+npm install
+npm run dev          # http://localhost:5173
+```
+
+The Flask API sends no CORS headers, so the dev server proxies `/api/*` to
+it. Point at a different API (e.g. the k8s port-forward) with
+`API_URL=http://localhost:5051 npm run dev`. Strategy parameter fields are
+defined in `frontend/src/strategyParams.js` since `/strategies` only
+returns names.
 
 ## Run on Kubernetes
 
@@ -274,4 +314,32 @@ resamples the observed return series with replacement (default 1,000
 times) and reports the percentile interval of a metric across resamples.
 It answers "how much would this point estimate vary by chance alone,"
 which is a different (narrower) claim than "will this work
-out-of-sample" -- useful for telling a real edge from noise.
+out-of-sample" -- useful for telling a real edge from noise. Pass
+`block_size` for a moving-block bootstrap, which resamples runs of
+consecutive days instead of single days so the dependence in strategy
+returns (positions held for weeks, volatility clustering) isn't shuffled
+away.
+
+**Multiple-testing correction.** A per-test 95% CI is the wrong bar once
+you've run 55 tests and are reporting the best ones -- ~2-3 will clear it
+by chance. `metrics/multiple_testing.py` implements Holm (controls the
+chance of any false positive; used for the 4 pre-registered candidates)
+and Benjamini-Hochberg (controls the share of false discoveries; used to
+screen all 55), plus Bonferroni and Benjamini-Yekutieli for comparison.
+Plain Bonferroni is never preferable to Holm; BY is BH made valid under
+arbitrary correlation between tests (relevant since SPY/QQQ/MSFT/NVDA
+move together).
+
+**Benchmark against buy-and-hold, not zero.** Every strategy here is
+long-or-flat, so on a stock that went up, "mean return > 0" is nearly
+free -- holding the stock beats zero too. `evaluation.evaluate` runs
+buy-and-hold of the same ticker through the same engine (same next-open
+fills, same costs) and tests the daily return difference with a paired
+t-test.
+
+**Walk-forward validation.** A single train/test split gives one number
+from one market regime, and once that window has been used to pick
+"winners" it's no longer out-of-sample for them.
+`validation.walk_forward_splits` re-fits on all data before each calendar
+year and tests on that year alone, giving one genuinely out-of-sample
+result per regime (2020 crash, 2022 bear market, ...).

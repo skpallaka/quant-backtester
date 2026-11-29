@@ -158,5 +158,5 @@ path is chosen instead) would need.
 | Kubernetes orchestration | Done, verified live locally via kind -- not EKS/ECS |
 | AWS deployment (RDS, EKS/ECS) | Planned |
 
-49 tests pass locally and in CI. The repo is at
+73 tests pass locally and in CI. The repo is at
 [github.com/skpallaka/quant-backtester](https://github.com/skpallaka/quant-backtester).
